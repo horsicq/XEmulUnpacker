@@ -694,6 +694,141 @@ static QByteArray guBuildPE(XEmuMemoryManager *pMemoryManager, quint64 nImageBas
     return baResult;
 }
 
+// Rebuild a pure 16-bit MS-DOS MZ executable from real-mode memory.
+static QByteArray guBuildMZ(XEmuMemoryManager *pMemoryManager, quint64 nImageBase, quint64 nImageSize, quint64 nOepAbs, quint64 nOepFromAddr,
+                            quint64 nSpAbs, const QSet<quint64> &setDirtyPages, int *pnSections)
+{
+    if (pnSections) {
+        *pnSections = 0;
+    }
+
+    // If the DOS loader mapped all of real-mode RAM as [0, 0x120000) with nImageBase == 0,
+    // skip the IVT/BDA/PSP area and anchor the load module at the lowest unpacked/OEP page.
+    quint64 nLoadBase = nImageBase;
+    if (nLoadBase == 0) {
+        quint64 nMinDirty = ~0ull;
+        for (QSet<quint64>::const_iterator it = setDirtyPages.constBegin(); it != setDirtyPages.constEnd(); ++it) {
+            if ((*it >= 0x1000) && (*it < nMinDirty)) {
+                nMinDirty = *it;
+            }
+        }
+        if ((nMinDirty != ~0ull) && (nMinDirty <= nOepAbs)) {
+            nLoadBase = nMinDirty;
+        } else {
+            nLoadBase = nOepAbs & ~(quint64)0xFFF;
+        }
+    }
+
+    if (nOepAbs < nLoadBase) {
+        return QByteArray();
+    }
+
+    // Determine upper bound of the unpacked load module.
+    // Relocating DOS stubs (LZEXE, PKLITE, EXEPACK, ...) copy themselves above the unpacked
+    // module and jump downward to OEP, so cap before nOepFromAddr when it sits above OEP.
+    quint64 nMaxEnd = nImageBase + nImageSize;
+    if ((nOepFromAddr > nOepAbs) && (nOepFromAddr < nMaxEnd)) {
+        nMaxEnd = nOepFromAddr;
+    }
+
+    quint64 nDumpEnd = nMaxEnd;
+    if (!setDirtyPages.isEmpty()) {
+        quint64 nMaxDirtyEnd = (nOepAbs & ~(quint64)0xFFF) + XEmuMemoryManager::N_PAGE_SIZE;
+        for (QSet<quint64>::const_iterator it = setDirtyPages.constBegin(); it != setDirtyPages.constEnd(); ++it) {
+            quint64 nPageEnd = *it + XEmuMemoryManager::N_PAGE_SIZE;
+            if ((*it >= nLoadBase) && (*it < nMaxEnd) && (nPageEnd > nMaxDirtyEnd)) {
+                nMaxDirtyEnd = nPageEnd;
+            }
+        }
+        nDumpEnd = qMin(nMaxEnd, nMaxDirtyEnd);
+    }
+
+    if (nDumpEnd <= nLoadBase) {
+        return QByteArray();
+    }
+
+    bool bOk = false;
+    QByteArray baLoad = pMemoryManager->read(nLoadBase, nDumpEnd - nLoadBase, &bOk);
+    if (!bOk || baLoad.isEmpty()) {
+        return QByteArray();
+    }
+
+    // Trim trailing zero padding (DOS BSS / unused RAM), keeping at least past OEP.
+    const quint32 nOepRel = (quint32)(nOepAbs - nLoadBase);
+    int nTrimmed = baLoad.size();
+    const int nMinLen = qMin(baLoad.size(), (int)(nOepRel + 16));
+    while ((nTrimmed > nMinLen) && (baLoad.at(nTrimmed - 1) == '\0')) {
+        nTrimmed--;
+    }
+    baLoad.truncate(nTrimmed);
+
+    // Derive relative CS:IP from linear OEP offset.
+    quint16 nCs = 0;
+    quint16 nIp = 0;
+    if (nOepRel < 0x10000u) {
+        nCs = 0;
+        nIp = (quint16)nOepRel;
+    } else {
+        nCs = (quint16)(nOepRel >> 4);
+        nIp = (quint16)(nOepRel & 0x0Fu);
+    }
+
+    // Derive relative SS:SP and minimum extra paragraphs (e_minalloc).
+    quint16 nSs = 0;
+    quint16 nSp = 0;
+    quint16 nMinAlloc = 0x0100;  // 4 KB headroom
+    if ((nSpAbs > nLoadBase) && (nSpAbs < nLoadBase + 0x100000ULL)) {
+        const quint32 nSpRel = (quint32)(nSpAbs - nLoadBase);
+        if (nSpRel < 0x10000u) {
+            nSs = 0;
+            nSp = (quint16)nSpRel;
+        } else {
+            const quint32 nTargetSp = 0x1000u;
+            const quint32 nSsBase = (nSpRel > nTargetSp) ? ((nSpRel - nTargetSp) & ~0x0Fu) : 0u;
+            nSs = (quint16)(nSsBase >> 4);
+            nSp = (quint16)(nSpRel - nSsBase);
+        }
+        if (nSpRel > (quint32)baLoad.size()) {
+            const quint32 nExtraParas = (nSpRel - (quint32)baLoad.size() + 15u) >> 4;
+            nMinAlloc = (quint16)qMin<quint32>(0xFFFFu, nExtraParas + 0x0100u);
+        }
+    } else {
+        nSs = (quint16)(((quint32)baLoad.size() + 15u) >> 4);
+        nSp = 0x1000u;
+    }
+
+    const quint16 nHeaderParas = 2;  // 32-byte MZ header (paragraph-aligned)
+    const quint32 nHeaderSize = (quint32)nHeaderParas << 4;
+    const quint32 nTotalSize = nHeaderSize + (quint32)baLoad.size();
+    const quint16 nLastPageBytes = (quint16)(nTotalSize & 0x1FFu);
+    const quint16 nTotalPages = (quint16)((nTotalSize + 0x1FFu) >> 9);
+
+    QByteArray baResult((int)nTotalSize, (char)0);
+    char *p = baResult.data();
+
+    wr16(p + 0x00, 0x5A4D);          // e_magic ("MZ")
+    wr16(p + 0x02, nLastPageBytes);  // e_cblp
+    wr16(p + 0x04, nTotalPages);     // e_cp
+    wr16(p + 0x06, 0);               // e_crlc (no relocation table yet)
+    wr16(p + 0x08, nHeaderParas);    // e_cparhdr
+    wr16(p + 0x0A, nMinAlloc);       // e_minalloc
+    wr16(p + 0x0C, 0xFFFF);          // e_maxalloc
+    wr16(p + 0x0E, nSs);             // e_ss
+    wr16(p + 0x10, nSp);             // e_sp
+    wr16(p + 0x12, 0);               // e_csum
+    wr16(p + 0x14, nIp);             // e_ip
+    wr16(p + 0x16, nCs);             // e_cs
+    wr16(p + 0x18, 0x001C);          // e_lfarlc
+    wr16(p + 0x1A, 0);               // e_ovno
+
+    memcpy(p + nHeaderSize, baLoad.constData(), (size_t)baLoad.size());
+
+    if (pnSections) {
+        *pnSections = 1;
+    }
+    return baResult;
+}
+
 QByteArray XEmulUnpacker::_buildMachO(XEmuMemoryManager *pMemoryManager, quint64 nImageBase, quint64 nImageSize, quint64 nOepAbs, bool bIs64, quint32 nCpuType,
                                       quint32 nCpuSubtype, int *pnSegments)
 {
@@ -1022,6 +1157,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
     // to an in-image OEP, so they need a different completion signal.
     bool bElf = false;
     bool bMachO = false;
+    bool bMsDos = false;
     quint64 nInputEntry = 0;
     quint32 nMachCpuType = 0;
     quint32 nMachCpuSubtype = 0;
@@ -1049,6 +1185,29 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
                     nMachCpuSubtype = e[8] | (e[9] << 8) | (e[10] << 16) | ((quint32)e[11] << 24);
                 } else if ((nMagic == 0xBEBAFECA) || (nMagic == 0xCAFEBABE) || (nMagic == 0xBFBAFECA) || (nMagic == 0xCAFEBABF)) {
                     bMachO = true;  // universal binary; cputype filled in from the loaded slice below
+                } else if (baHdr.size() >= 0x1C) {
+                    quint16 nDosMagic = e[0] | (e[1] << 8);
+                    if ((nDosMagic == 0x5A4D) || (nDosMagic == 0x4D5A)) {
+                        file.seek(0);
+                        XPE pe(&file);
+                        if (!pe.isValid()) {
+                            bool bNewExe = false;
+                            quint16 nRelocOff = e[0x18] | (e[0x19] << 8);
+                            if ((nRelocOff >= 0x40) && (baHdr.size() >= 0x40)) {
+                                quint32 nNewOff = e[0x3C] | (e[0x3D] << 8) | ((quint32)e[0x3E] << 16) | ((quint32)e[0x3F] << 24);
+                                if ((nNewOff >= 0x40) && file.seek(nNewOff)) {
+                                    QByteArray baSig = file.read(4);
+                                    if ((baSig.size() >= 2) &&
+                                        (baSig.startsWith("PE") || baSig.startsWith("NE") || baSig.startsWith("LE") || baSig.startsWith("LX"))) {
+                                        bNewExe = true;
+                                    }
+                                }
+                            }
+                            if (!bNewExe) {
+                                bMsDos = true;
+                            }
+                        }
+                    }
                 }
             }
             file.close();
@@ -1139,6 +1298,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
     qint64 nSteps = 0;
     bool bOep = false;
     quint64 nOepAbs = 0;
+    quint64 nOepFromAddr = 0;
 
     // Deferred write-then-execute (see OPTIONS::nOepDeferTailSteps): a remembered first
     // write-then-execute candidate, kept while the run continues to prefer a later
@@ -1200,7 +1360,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
     // (its transfers are section -1, never mistaken for an OEP hand-off) and the whole sequence
     // runs inside the OEP-detection loop below, so the eventual hand-off is detected normally.
     // 32-bit only (stdcall callbacks clean their own 3 args via `ret 0xC`); 64-bit TLS is rare.
-    if (!bElf && !bMachO && !mainModule.bIs64 && (nStartPC >= nImageBase) && (nStartPC < nImageBase + nImageSize)) {
+    if (!bElf && !bMachO && !bMsDos && !mainModule.bIs64 && (nStartPC >= nImageBase) && (nStartPC < nImageBase + nImageSize)) {
         const quint64 nLfanew = guReadMem(pMM, nImageBase + 0x3C, 4);
         const quint64 nOpt = nImageBase + nLfanew + 0x18;
         const quint32 nTlsRva = (quint32)guReadMem(pMM, nOpt + 0x60 + 9 * 8, 4);  // DataDirectory[9] (PE32)
@@ -1287,6 +1447,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
                         // Cross-section transfer into written memory: the OEP hand-off.
                         bOep = true;
                         nOepAbs = nPC;
+                        nOepFromAddr = nLastRealPC;
                         result.sMethod = QStringLiteral("write-then-execute");
                         break;
                     }
@@ -1295,6 +1456,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
                     // Fallback (off by default): a cross-section transfer into raw memory.
                     bOep = true;
                     nOepAbs = nPC;
+                    nOepFromAddr = nLastRealPC;
                     result.sMethod = QStringLiteral("section-hop");
                     break;
                 }
@@ -1363,7 +1525,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
                 nOepAbs = nStartPC;
                 result.sMethod = QStringLiteral("ASPack TLS callback exit");
             }
-            if (!bElf && !bMachO && !bOep && !bWtePending && setDirtyPages.isEmpty() && (nStartPC >= nImageBase) && (nStartPC < nImageBase + nImageSize) &&
+            if (!bElf && !bMachO && !bMsDos && !bOep && !bWtePending && setDirtyPages.isEmpty() && (nStartPC >= nImageBase) && (nStartPC < nImageBase + nImageSize) &&
                 (si.nAddress >= nStubBase) && (si.nAddress < nStubLimit)) {
                 // EP-is-OEP "stored"/passthrough output (cexe, 20to4, UPolyX on an incompressible
                 // input): the mapped image was NEVER self-modified (no in-image page went dirty)
@@ -1492,6 +1654,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
                 if (matchOEP(ctx, options)) {
                     bOep = true;
                     nOepAbs = nNext;
+                    nOepFromAddr = nInstrAddr;
                     result.sMethod = getPackerName() + QStringLiteral(" signature");
                     break;
                 }
@@ -1532,6 +1695,7 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
             if (bRetInImage && !bCallerInImage && setDirtyPages.contains(nRetPage)) {
                 bOep = true;
                 nOepAbs = nRet;
+                nOepFromAddr = nLastRealPC;
                 result.sMethod = QStringLiteral("api-return");
                 break;
             }
@@ -1634,6 +1798,8 @@ XEmulUnpacker::RESULT XEmulUnpacker::unpack(const QString &sFileName, const OPTI
         // Default the CPU type for a universal-binary input from the loaded slice.
         quint32 nCpuType = nMachCpuType ? nMachCpuType : (mainModule.bIs64 ? 0x01000007u : 0x00000007u);
         result.baPE = _buildMachO(pMM, nImageBase, nImageSize, nOepAbs, mainModule.bIs64, nCpuType, nMachCpuSubtype, &result.nSections);
+    } else if (bMsDos) {
+        result.baPE = guBuildMZ(pMM, nImageBase, nImageSize, nOepAbs, nOepFromAddr, (quint64)pArch->getStackPointer(pRegs), setDirtyPages, &result.nSections);
     } else {
         // Also scan the FINAL image for IAT slots: packers that preserve the original import
         // directory get their IAT patched at process setup (before the write watcher was
