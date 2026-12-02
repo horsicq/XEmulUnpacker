@@ -35,6 +35,7 @@ HEADERS += \
     $$PWD/packers/xemulunpacker_npack.h \
     $$PWD/packers/xemulunpacker_fishpepacker.h \
     $$PWD/packers/xemulunpacker_kkrunchy.h \
+    $$PWD/packers/xemulunpacker_lzexe.h \
     $$PWD/packers/xemulunpacker_packman.h \
     $$PWD/packers/xemulunpacker_qingqiz.h \
     $$PWD/packers/xemulunpacker_quickpacknt.h \
@@ -83,6 +84,7 @@ SOURCES += \
     $$PWD/packers/xemulunpacker_npack.cpp \
     $$PWD/packers/xemulunpacker_fishpepacker.cpp \
     $$PWD/packers/xemulunpacker_kkrunchy.cpp \
+    $$PWD/packers/xemulunpacker_lzexe.cpp \
     $$PWD/packers/xemulunpacker_packman.cpp \
     $$PWD/packers/xemulunpacker_qingqiz.cpp \
     $$PWD/packers/xemulunpacker_quickpacknt.cpp \

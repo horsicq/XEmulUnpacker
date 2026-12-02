@@ -86,6 +86,8 @@ set(XEMULUNPACKER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_fishpepacker.h
     ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_kkrunchy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_kkrunchy.h
+    ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_lzexe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_lzexe.h
     ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_packman.cpp
     ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_packman.h
     ${CMAKE_CURRENT_LIST_DIR}/packers/xemulunpacker_qingqiz.cpp

@@ -37,6 +37,7 @@
 #include "packers/xemulunpacker_fishpepacker.h"
 #include "packers/xemulunpacker_fsg.h"
 #include "packers/xemulunpacker_kkrunchy.h"
+#include "packers/xemulunpacker_lzexe.h"
 #include "packers/xemulunpacker_mew.h"
 #include "packers/xemulunpacker_mpress.h"
 #include "packers/xemulunpacker_neolite.h"
@@ -105,6 +106,7 @@ const ENTRY g_entries[] = {
     {"nPack", &make<XEmulUnpackerNPack>},
     {"Fish PE Packer", &make<XEmulUnpackerFishPEPacker>},
     {"kkrunchy", &make<XEmulUnpackerKKrunchy>},
+    {"LZEXE (MS-DOS)", &make<XEmulUnpackerLZEXE>},
     {"Packman", &make<XEmulUnpackerPackman>},
     {"QingQiz", &make<XEmulUnpackerQingQiz>},
     {"QuickPack NT", &make<XEmulUnpackerQuickPackNT>},
