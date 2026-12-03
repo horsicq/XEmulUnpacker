@@ -65,7 +65,7 @@ bool XEmulUnpackerLZEXE::matchOEP(const OEP_CONTEXT &c, const OPTIONS &options) 
     //   cli / mov ss, si / mov sp, di / sti
     //   cs jmp far [bx]   -> 2E FF 27 (3 bytes)
     //   jmp far [bx]      -> FF 27    (2 bytes)
-    if ((c.nPrevSize == 3) && ((c.prev32() & 0xFFFFFFu) == 0x27FF2Eu)) {
+    if ((c.nPrevSize == 3) && (c.prev16() == 0xFF2Eu) && (c.baPrevCode.size() >= 3) && (c.baPrevCode.at(2) == 0x27)) {
         return true;
     }
     if ((c.nPrevSize == 2) && (c.prev16() == 0x27FFu)) {
